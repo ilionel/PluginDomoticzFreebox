@@ -4,7 +4,7 @@
 # Credit: https://matdomotique.wordpress.com/2018/03/25/plugin-freebox-pour-domoticz/
 #
 """
-<plugin key="Freebox" name="Freebox (via API)" author="supermat &amp; ilionel" version="2.1.4" wikilink="https://www.domoticz.com/wiki/Plugins" externallink="https://matdomotique.wordpress.com/2018/03/25/plugin-freebox-pour-domoticz">
+<plugin key="Freebox" name="Freebox (via API)" author="supermat &amp; ilionel" version="2.2.0" wikilink="https://www.domoticz.com/wiki/Plugins" externallink="https://matdomotique.wordpress.com/2018/03/25/plugin-freebox-pour-domoticz">
     <description>
         <br/>
         <h2>Initialisation</h2><br/>
@@ -93,6 +93,7 @@ class FreeboxPlugin:
     _tick = 0
     _fbx = None         # Long-lived Freebox API session (freebox.FbxApp)
     _connection = None  # 'connection/' data, fetched once per refresh cycle
+    _devices_created = False  # Devices are created once the Freebox has been reached
 
     def __init__(self):
         return
@@ -667,9 +668,13 @@ class FreeboxPlugin:
         Returns:
             freebox.FbxApp: Freebox API session
         """
+        if self._fbx is not None and self._fbx.info is None:
+            self._close_fbx()  # '/api_version' failed (box model unknown): start a new session
         if self._fbx is None:
             self._fbx = freebox.FbxApp("idPluginDomoticz", self.token, host=self.freebox_url)
-        self._fbx.unreachable = False  # New cycle: try to reach the Freebox again
+        # New cycle: try to reach the Freebox again
+        self._fbx.unreachable = False
+        self._fbx.auth_failed = False
         return self._fbx
 
     def _close_fbx(self):
@@ -687,6 +692,22 @@ class FreeboxPlugin:
             self._connection = f.call('connection/')
         return self._connection
 
+    def _create_devices(self, f):
+        # Create (and update) devices; retried at next heartbeat if the Freebox was unreachable
+        self._connection = None
+        self._run_steps("OnStart", [
+            self._create_devices_storages,
+            self._create_devices_rates,
+            self._create_devices_sensors,
+            self._create_devices_alarm,
+            self._create_devices_presence,
+            self._create_devices_wifi,
+            self._create_devices_wan,
+            self._create_devices_players,
+            self._create_devices_precord,
+            ], f)
+        self._devices_created = not (f.unreachable or f.auth_failed)
+
     def _str_precode_state(self, timestamp):
         if timestamp == -1:
             return "Aucun enregistrement n'est programmé"
@@ -703,20 +724,9 @@ class FreeboxPlugin:
         try:
             if self.init() :
                 self._close_fbx()  # Parameters may have changed: start a new session
-                f = self._get_fbx()
-                self._connection = None
+                self._devices_created = False
                 self._run_steps("OnStart", [self._create_devices_reboot])
-                self._run_steps("OnStart", [
-                    self._create_devices_storages,
-                    self._create_devices_rates,
-                    self._create_devices_sensors,
-                    self._create_devices_alarm,
-                    self._create_devices_presence,
-                    self._create_devices_wifi,
-                    self._create_devices_wan,
-                    self._create_devices_players,
-                    self._create_devices_precord,
-                    ], f)
+                self._create_devices(self._get_fbx())
             DumpConfigToLog()
         except Exception as e:
             Domoticz.Error(f"OnStart error: {e}")
@@ -816,6 +826,9 @@ class FreeboxPlugin:
 
         try:
             f = self._get_fbx()
+            if not self._devices_created:
+                self._create_devices(f)  # Freebox was unreachable when the plugin started
+                return
             self._connection = None
             self._run_steps("onHeartbeat", [
                 self._refresh_devices_storages,

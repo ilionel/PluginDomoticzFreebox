@@ -29,6 +29,23 @@ TV_API_VER = '8'                        # TV Player API version
 REGISTER_TMOUT = 30                     # Timout in sec (for Obtain an app_token)
 API_TMOUT = 4                           # Timout in sec (for API response)
 CA_FILE = 'freebox_certificates.pem'
+AUTH_ERRORS = ('auth_required', 'invalid_token')  # Freebox error codes of an invalid session
+
+
+def _mask_headers(headers):
+    """
+    Copy of HTTP headers safe to log (session token masked)
+
+    Args:
+        headers (dict of str: str): HTTP HEADERS (or None)
+
+    Returns:
+        (dict of str: str): headers with 'X-Fbx-App-Auth' value masked
+    """
+    if not headers:
+        return headers
+    return {key: ('****' if key.lower() == 'x-fbx-app-auth' else value)
+            for key, value in headers.items()}
 
 
 class FbxCnx:
@@ -54,10 +71,10 @@ class FbxCnx:
             self.info = json.loads(response.decode())
             Domoticz.Debug(f"Supported API version: {self.info['api_version']}")
             Domoticz.Debug(f"Freebox model: {self.info['box_model']}")
-        except (urllib.error.HTTPError, urllib.error.URLError) as error:
-            Domoticz.Error(f"Init error ('/api_version'): {error}")
         except timeout:
             Domoticz.Error('Timeout when call ("/api_version")')
+        except (OSError, ValueError) as error:  # HTTP/URL error, connection reset, invalid JSON
+            Domoticz.Error(f"Init error ('/api_version'): {error}")
         if self.info is None:
             Domoticz.Error(
                 'Fatal error: Unable to initialize Freebox connection!')
@@ -80,7 +97,7 @@ class FbxCnx:
         url = self.host + '/api/v' + str(self.api_ver) + '/' + path
         Domoticz.Debug('API REQUEST - URL: ' + url)
         Domoticz.Debug('API REQUEST - Method: ' + method)
-        Domoticz.Debug('API REQUEST - Headers: ' + f"{headers}")
+        Domoticz.Debug('API REQUEST - Headers: ' + f"{_mask_headers(headers)}")
         Domoticz.Debug('API REQUEST - Data: ' + f"{data}")
         if data is not None:
             data = json.dumps(data)
@@ -190,6 +207,7 @@ class FbxApp(FbxCnx):
     """
     tv_player = None
     unreachable = False  # Set on network error: skip next calls until reset by the caller
+    auth_failed = False  # Set when a new session can't be opened: skip next calls until reset
 
     def __init__(self, app_id, app_token, host=HOST, session_token=None):
         FbxCnx.__init__(self, host)
@@ -235,7 +253,7 @@ class FbxApp(FbxCnx):
             body = json.loads(error.read().decode())
         except (ValueError, OSError, AttributeError):
             return False
-        return isinstance(body, dict) and body.get('error_code') in ('auth_required', 'invalid_token')
+        return isinstance(body, dict) and body.get('error_code') in AUTH_ERRORS
 
     def _auth_request(self, path, method='GET', data=None):
         """
@@ -256,7 +274,14 @@ class FbxApp(FbxCnx):
             if not self._is_auth_error(error):
                 raise
         Domoticz.Debug('Session expired: opening a new session')
-        self.session_token = self._mksession(self.app_id, self.app_token)
+        try:
+            self.session_token = self._mksession(self.app_id, self.app_token)
+        except urllib.error.HTTPError:
+            # Freebox refuses the app token (revoked or wrong): no use retrying each call
+            self.auth_failed = True
+            Domoticz.Error('Authentication refused by the Freebox: the app token may have been '
+                           'revoked. Empty the "Token" field and restart the plugin to register again.')
+            raise
         return self._request(path, method, {"X-Fbx-App-Auth": self.session_token}, data)
 
     def post(self, path, data=None):
@@ -308,21 +333,26 @@ class FbxApp(FbxCnx):
             (dict of str: str): Freebox API Response as dictionary
         """
         result = {}
-        if self.unreachable:
-            Domoticz.Debug(f"Freebox unreachable: skip call ('{path}')")
+        if self.unreachable or self.auth_failed:
+            Domoticz.Debug(f"Freebox unreachable or authentication refused: skip call ('{path}')")
             return result
         try:
             api_result = self.get(path)
-            if api_result['success'] and 'result' in api_result:
+            if api_result.get('success') and 'result' in api_result:
                 result = api_result['result']
         except urllib.error.HTTPError as error:
-            Domoticz.Error(f"API Error ('{path}'): {error}")
-        except urllib.error.URLError as error:
-            self.unreachable = True  # Network error: avoid waiting a timeout for each call
-            Domoticz.Error(f"API Error ('{path}'): {error}")
+            if not self.auth_failed:  # Authentication failure is already logged
+                Domoticz.Error(f"API Error ('{path}'): {error}")
         except timeout:
             self.unreachable = True
             Domoticz.Error(f"Timeout when call ('{path}')")
+        except OSError as error:
+            # URLError or connection reset/closed by the Freebox (e.g. while rebooting):
+            # avoid waiting a timeout for each call
+            self.unreachable = True
+            Domoticz.Error(f"API Error ('{path}'): {error}")
+        except ValueError as error:
+            Domoticz.Error(f"API Error ('{path}'): invalid response ({error})")
         return result
 
     def percent(self, value, total, around=2):
@@ -626,8 +656,13 @@ class FbxApp(FbxCnx):
         Reboot the Freebox server
         """
         Domoticz.Debug('Try to reboot')
-        response = self.post("system/reboot")
-        if response['success']:
+        try:
+            response = self.post("system/reboot")
+        except urllib.error.HTTPError as error:
+            if error.code != 403 or self.auth_failed:
+                raise
+            response = {}  # 403: the app is not allowed to reboot the Freebox
+        if response.get('success'):
             Domoticz.Debug('Reboot initiated')
         else:
             Domoticz.Error('Error: You must grant reboot permission')
@@ -645,7 +680,7 @@ class FbxApp(FbxCnx):
         precord = False
         now = int(time.time())
         next_recording = now -1 # -1 if none programmed PVR record
-        result = self.call('/pvr/programmed')
+        result = self.call('pvr/programmed')
         Domoticz.Debug(f"PVR Programmed List: {result}")
         for pvr in result:
             if pvr['state'] == 'waiting_start_time':
@@ -688,7 +723,7 @@ class FbxApp(FbxCnx):
             self.info = self.getinfo()
 
         def getinfo(self):
-            result = self.server.call('/system')
+            result = self.server.call('system')
             Domoticz.Debug(f"Freebox Server Infos: {result}")
             return result
 
@@ -710,7 +745,7 @@ class FbxApp(FbxCnx):
             self.info = self.getinfo()
 
         def getinfo(self):
-            result = self.server.call('/player')
+            result = self.server.call('player')
             if result:
                 self.server.tv_player = True
                 Domoticz.Debug('Player(s) are registered on the local network')
@@ -730,18 +765,26 @@ class FbxApp(FbxCnx):
 
         def state(self, uid):
             status = None
+            if self.server.unreachable or self.server.auth_failed:
+                return status
             try:
                 response = self.server.get(
-                    f"/player/{uid}/api/v{TV_API_VER}/status")
+                    f"player/{uid}/api/v{TV_API_VER}/status")
             except (urllib.error.HTTPError, urllib.error.URLError) as error:
                 # If player is shutdown : Error="Gateway Time-out"
                 if getattr(error, 'code', None) == 504:  # error != 'Gateway Time-out'
                     status = False
                 else:
+                    if not isinstance(error, urllib.error.HTTPError):
+                        self.server.unreachable = True  # Network error
                     Domoticz.Error(
-                        f"API Error ('/player/{uid}/api/v{TV_API_VER}/status'):  {error}")
+                        f"API Error ('player/{uid}/api/v{TV_API_VER}/status'):  {error}")
             except timeout:
+                self.server.unreachable = True
                 Domoticz.Error('Timeout')
+            except OSError as error:  # Connection reset/closed by the Freebox
+                self.server.unreachable = True
+                Domoticz.Error(f"API Error ('player/{uid}/api/v{TV_API_VER}/status'):  {error}")
             else:
                 power_state = (response.get('result') or {}).get('power_state')
                 if response.get('success') and power_state:
